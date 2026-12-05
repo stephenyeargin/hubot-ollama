@@ -62,6 +62,7 @@ Prompts are sanitized and truncated if they exceed the configured limit.
 | `HUBOT_OLLAMA_MEMORY_MAX_ENTRIES` | Optional | `200` | Max memory entries per context scope before least-recently-accessed eviction |
 | `HUBOT_OLLAMA_MEMORY_MAX_CONTENT_CHARS` | Optional | `4000` | Max characters stored per memory entry |
 | `HUBOT_OLLAMA_MEMORY_MAX_SUMMARY_CHARS` | Optional | `200` | Max characters for a memory's summary |
+| `HUBOT_OLLAMA_IMAGES_ENABLED` | Optional | `true` | Send Slack image attachments to vision-capable models |
 | `HUBOT_OLLAMA_WEB_ENABLED` | Optional | `false` | Enable web-assisted workflow that can search/fetch context |
 | `HUBOT_OLLAMA_WEB_MAX_RESULTS` | Optional | `5` | Max search results to use (capped at 10) |
 | `HUBOT_OLLAMA_WEB_FETCH_CONCURRENCY` | Optional | `3` | Parallel fetch concurrency |
@@ -153,6 +154,15 @@ When `HUBOT_OLLAMA_WEB_ENABLED=true` and the connected Ollama host supports web 
 
 ### Slack Tables
 When running with the Slack adapter, a markdown table in the model's reply is sent as a native Block Kit [table block](https://docs.slack.dev/reference/block-kit/blocks/table-block/), inline with the surrounding text. The plain-text `text` field still carries an ASCII rendering as the notification fallback. Tables beyond Slack's limits (100 rows, 20 columns, 10,000 cell characters across the whole message) stay as ASCII code blocks, and a reply that would need more than 50 blocks is sent as text only.
+
+### Slack Image Attachments
+When running with the Slack adapter, PNG, JPEG, and WebP images attached to a prompt (e.g. `@hubot ask what's wrong with this graph?` with a screenshot) are passed to the model, provided the model reports the `vision` capability (e.g. `gemma3`, `qwen2.5vl`, `llama3.2-vision`). With a model that lacks vision, the bot says so and answers from the text alone.
+
+- Requires the `files:read` Slack scope. The bot token is taken from the adapter's client, falling back to `HUBOT_SLACK_BOT_TOKEN`.
+- Up to 4 images per message, each at most 10 MB. Images that fail to download are skipped with a note.
+- Images are only sent with the current prompt and are not kept in conversation history.
+- Image content is treated as untrusted, like web results: `hubot_ollama_run_command` refuses mutating commands in an interaction that includes images.
+- Set `HUBOT_OLLAMA_IMAGES_ENABLED=false` to turn this off.
 
 ### Slack Reactions And Status
 When running with the Slack adapter, hubot-ollama uses reactions/status indicators on the triggering message:

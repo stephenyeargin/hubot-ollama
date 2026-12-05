@@ -26,6 +26,7 @@
 //   HUBOT_OLLAMA_MEMORY_MAX_ENTRIES - Max memory entries per context scope before least-recently-accessed eviction (default: 200)
 //   HUBOT_OLLAMA_MEMORY_MAX_CONTENT_CHARS - Max characters stored per memory entry (default: 4000)
 //   HUBOT_OLLAMA_MEMORY_MAX_SUMMARY_CHARS - Max characters for a memory's summary (default: 200)
+//   HUBOT_OLLAMA_IMAGES_ENABLED - Send Slack image attachments to vision-capable models (default: true)
 //
 // Commands:
 //   hubot ask <prompt> - Ask Ollama a question
@@ -49,7 +50,7 @@ const { fetchCloudUsage } = require('./tools/ollama-client');
 const createWebFetchTool = require('./tools/web-fetch-tool');
 const createWebSearchTool = require('./tools/web-search-tool');
 const { applyLoggerShims } = require('./utils/hubot-compat');
-const { formatCloudUsage, getAdapterType, sanitizeText, sanitizeSlackBroadcasts, detectPromptInjection, getExistingSlackThread, getSlackThreadTs, raceAbort, truncate } = require('./utils/ollama-utils');
+const { formatCloudUsage, getAdapterType, sanitizeText, sanitizeSlackBroadcasts, detectPromptInjection, getExistingSlackThread, getSlackImageFiles, getSlackThreadTs, raceAbort, truncate } = require('./utils/ollama-utils');
 const { convertToSlackFormat, convertToSlackBlocks } = require('./utils/slack-formatter');
 
 module.exports = (robot) => {
@@ -99,6 +100,9 @@ module.exports = (robot) => {
   const MEMORY_MAX_ENTRIES = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_ENTRIES', 200));
   const MEMORY_MAX_CONTENT_CHARS = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_CONTENT_CHARS', 4000));
   const MEMORY_MAX_SUMMARY_CHARS = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_SUMMARY_CHARS', 200));
+  const IMAGES_ENABLED = /^(?:1|true|yes)$/i.test(process.env.HUBOT_OLLAMA_IMAGES_ENABLED || 'true');
+  const MAX_IMAGES = 4;
+  const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
   // Emoji used with compatible adapters to indicate processing state
   const REQUEST_THINKING_EMOJI = 'thought_balloon';
@@ -785,47 +789,82 @@ IMPORTANT: Keep the summary under 600 characters.`;
 
   const clearThinkingStatus = async (msg) => setThinkingStatus(msg, '');
 
-  // Model tool support cache to avoid repeated probes. A successful probe is
+  // Model capability cache to avoid repeated probes. A successful probe is
   // cached indefinitely (a model's declared capabilities don't change at
   // runtime); a failed probe (e.g. transient network error) is only cached
   // briefly so it gets retried instead of permanently disabling tools.
-  let modelSupportsCached = null;
-  let modelSupportsCacheConfirmed = false;
-  let modelSupportsProbedAt = 0;
+  let modelCapsCached = null;
+  let modelCapsCacheConfirmed = false;
+  let modelCapsProbedAt = 0;
   const PROBE_FAILURE_RETRY_MS = 5 * 60 * 1000;
 
-  // Probe if the selected model supports tools via `ollama.show`
-  const probeModelToolsSupport = async (modelName) => {
-    if (modelSupportsCached !== null) {
-      const stillInCooldown = !modelSupportsCacheConfirmed && (Date.now() - modelSupportsProbedAt < PROBE_FAILURE_RETRY_MS);
-      if (modelSupportsCacheConfirmed || stillInCooldown) {
-        robot.logger.debug(`Model tool support (cached) model=${modelName}: ${modelSupportsCached}`);
-        return modelSupportsCached;
+  // Probe the selected model's capabilities (e.g. tools, vision) via `ollama.show`
+  const probeModelCapabilities = async (modelName) => {
+    if (modelCapsCached !== null) {
+      const stillInCooldown = !modelCapsCacheConfirmed && (Date.now() - modelCapsProbedAt < PROBE_FAILURE_RETRY_MS);
+      if (modelCapsCacheConfirmed || stillInCooldown) {
+        robot.logger.debug(`Model capabilities (cached) model=${modelName}: ${modelCapsCached.join(',')}`);
+        return modelCapsCached;
       }
     }
 
     try {
-      const info = await ollama.show({ model: modelName });
+      const info = await raceAbort(ollama.show({ model: modelName }), AbortSignal.timeout(TIMEOUT_MS));
       const caps = Array.isArray(info && info.capabilities) ? info.capabilities : [];
-      const capList = caps.map(String);
-      const supportsTools = capList.some(c => /tools/i.test(c));
-      modelSupportsCached = Boolean(supportsTools);
-      modelSupportsCacheConfirmed = true;
-      modelSupportsProbedAt = Date.now();
-      robot.logger.debug(`Model tool support (probed) model=${modelName}: ${modelSupportsCached} caps=${capList.join(',')}`);
-      return modelSupportsCached;
+      modelCapsCached = caps.map(c => String(c).toLowerCase());
+      modelCapsCacheConfirmed = true;
+      modelCapsProbedAt = Date.now();
+      robot.logger.debug(`Model capabilities (probed) model=${modelName}: ${modelCapsCached.join(',')}`);
+      return modelCapsCached;
     } catch (err) {
-      robot.logger.debug(`Model tool support probe failed for model=${modelName}: ${err && err.message}`);
-      modelSupportsCached = false;
-      modelSupportsCacheConfirmed = false;
-      modelSupportsProbedAt = Date.now();
-      return false;
+      robot.logger.debug(`Model capability probe failed for model=${modelName}: ${err && err.message}`);
+      modelCapsCached = [];
+      modelCapsCacheConfirmed = false;
+      modelCapsProbedAt = Date.now();
+      return modelCapsCached;
     }
+  };
+
+  // Slack's url_private requires the bot token; without `files:read` Slack
+  // answers 200 with an HTML login page, hence the content-type check.
+  const downloadSlackImages = async (files) => {
+    const token = robot?.adapter?.client?.web?.token || process.env.HUBOT_SLACK_BOT_TOKEN;
+    if (!token) {
+      robot.logger.warn('Image attachment skipped: no Slack bot token available');
+      return [];
+    }
+    const images = [];
+    for (const file of files.slice(0, MAX_IMAGES)) {
+      if (file.size > MAX_IMAGE_BYTES) {
+        robot.logger.info(`Image attachment skipped (${file.size} bytes exceeds ${MAX_IMAGE_BYTES}): ${file.name}`);
+        continue;
+      }
+      try {
+        const res = await fetch(file.url, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(TIMEOUT_MS)
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.startsWith('image/')) {
+          robot.logger.warn(`Image attachment download failed for ${file.name}: status=${res.status} type=${contentType} (does the Slack app have the files:read scope?)`);
+          continue;
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > MAX_IMAGE_BYTES) {
+          robot.logger.info(`Image attachment skipped (${buf.length} bytes exceeds ${MAX_IMAGE_BYTES}): ${file.name}`);
+          continue;
+        }
+        images.push(buf.toString('base64'));
+      } catch (err) {
+        robot.logger.warn(`Image attachment download failed for ${file.name}: ${err.message}`);
+      }
+    }
+    return images;
   };
 
   // Helper function to execute ollama API call with tool support
   // Workflow: (1) First call to determine tools if needed (2) Execute tool(s) (3) Second call to incorporate results
-  const askOllama = async (userPrompt, msg, conversationHistory = [], conversationSummary = null) => {
+  const askOllama = async (userPrompt, msg, conversationHistory = [], conversationSummary = null, images = []) => {
     robot.logger.debug(`Calling Ollama API with model: ${selectedModel}`);
 
     // Build messages array for chat API
@@ -874,7 +913,10 @@ IMPORTANT: Keep the summary under 600 characters.`;
     // Add current user prompt — wrapped in structural delimiters to reduce delimiter
     // injection risk (model can still be tricked, but explicit delimiters make it harder
     // to craft input that blends with system-level instructions).
-    messages.push({ role: 'user', content: `<user_input>${finalUserPrompt}</user_input>` });
+    /** @type {OllamaMessage} */
+    const userMessage = { role: 'user', content: `<user_input>${finalUserPrompt}</user_input>` };
+    if (images.length > 0) userMessage.images = images;
+    messages.push(userMessage);
     robot.logger.debug(`Assembled ${messages.length} messages for chat API`);
 
     // Track interaction statistics
@@ -946,7 +988,8 @@ IMPORTANT: Keep the summary under 600 characters.`;
     // can refuse confirmed:true once this flips true, regardless of what the
     // model claims.
     const UNTRUSTED_CONTENT_TOOLS = new Set(['hubot_ollama_web_search', 'hubot_ollama_web_fetch']);
-    let untrustedContentIngested = false;
+    // Attached images can carry injected instructions too (e.g. a screenshot of a web page).
+    let untrustedContentIngested = images.length > 0;
 
     // Create a unique invocation ID for per-invocation URL tracking
     // This allows URLs to be re-fetched in follow-up questions, but prevents
@@ -1089,7 +1132,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
       const tools = registry.getTools();
 
       // Check if model supports tools and tools are enabled
-      const modelSupportsTools = await probeModelToolsSupport(selectedModel);
+      const modelSupportsTools = (await probeModelCapabilities(selectedModel)).includes('tools');
       const shouldUseTwoCallWorkflow = TOOLS_ENABLED && modelSupportsTools && Object.keys(tools).length > 0;
 
       if (shouldUseTwoCallWorkflow) {
@@ -1566,7 +1609,20 @@ IMPORTANT: Keep the summary under 600 characters.`;
         reactionAdded = await addThinkingReaction(msg, REQUEST_THINKING_EMOJI);
       }
 
-      const { content: response, sources } = await askOllama(sanitizedPrompt, msg, conversationHistory, conversationSummary);
+      let images = [];
+      const imageFiles = IMAGES_ENABLED ? getSlackImageFiles(msg) : [];
+      if (imageFiles.length > 0) {
+        if ((await probeModelCapabilities(selectedModel)).includes('vision')) {
+          images = await downloadSlackImages(imageFiles);
+          if (images.length < Math.min(imageFiles.length, MAX_IMAGES)) {
+            msg.send(formatResponse('Note: some attached images could not be read and were skipped.', msg));
+          }
+        } else {
+          msg.send(formatResponse(`Note: the model \`${selectedModel}\` can't read images, so attachments were ignored.`, msg));
+        }
+      }
+
+      const { content: response, sources } = await askOllama(sanitizedPrompt, msg, conversationHistory, conversationSummary, images);
 
       if (!response || !response.trim()) {
         msg.send(formatResponse('Error: Ollama returned an empty response.', msg));
