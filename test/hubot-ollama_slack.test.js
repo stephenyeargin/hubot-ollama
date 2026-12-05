@@ -131,18 +131,25 @@ describe('hubot-ollama slack', () => {
         ]
       }
     });
-    const mockShow = (capabilities) => nock(OLLAMA_HOST).post('/api/show', { model: 'llama3.2' }).reply(200, { capabilities });
+    const mockShow = (model) => nock(OLLAMA_HOST).post('/api/show', { model }).reply(200, { capabilities: ['completion'] });
     let chatBody;
     const mockChat = () => nock(OLLAMA_HOST).post('/api/chat', (body) => { chatBody = body; return true; })
       .reply(200, { message: { role: 'assistant', content: 'A cat.' }, done: true });
 
-    beforeEach(() => {
+    beforeEach(async () => {
       chatBody = null;
+      process.env.HUBOT_OLLAMA_VISION_MODEL = 'qwen3-vl';
+      room.destroy();
+      room = await helper.createRoom();
       room.robot.adapter.client = { web: { token: 'xoxb-test' } };
     });
 
-    it('downloads images with the bot token and sends them to a vision model', async () => {
-      mockShow(['completion', 'vision']);
+    afterEach(() => {
+      delete process.env.HUBOT_OLLAMA_VISION_MODEL;
+    });
+
+    it('downloads images with the bot token and sends them to the vision model', async () => {
+      mockShow('qwen3-vl');
       const download = nock('https://files.slack.com', { reqheaders: { authorization: 'Bearer xoxb-test' } })
         .get('/files-pri/T1-F1/download/shot.png')
         .reply(200, PNG, { 'Content-Type': 'image/png' });
@@ -154,22 +161,22 @@ describe('hubot-ollama slack', () => {
       expect(download.isDone()).toBe(true);
       const userMessage = chatBody.messages[chatBody.messages.length - 1];
       expect(userMessage.images).toEqual([PNG.toString('base64')]);
+      expect(chatBody.model).toBe('qwen3-vl');
       expect(room.messages[1][1].text).toBe('A cat.');
     });
 
-    it('ignores attachments when the model lacks vision', async () => {
-      mockShow(['completion']);
+    it('uses the default model for prompts without images', async () => {
+      mockShow('llama3.2');
       mockChat();
 
-      await room.user.say('alice', imageMessage());
+      await room.user.say('alice', 'hubot ask what is the capital of France?');
       await new Promise((resolve) => setTimeout(resolve, 150));
 
-      expect(room.messages[1][1].text).toMatch(/can't read images/);
-      expect(chatBody.messages[chatBody.messages.length - 1].images).toBeUndefined();
+      expect(chatBody.model).toBe('llama3.2');
     });
 
-    it('skips images Slack serves as non-image content', async () => {
-      mockShow(['completion', 'vision']);
+    it('falls back to the default model when no image could be downloaded', async () => {
+      mockShow('llama3.2');
       nock('https://files.slack.com')
         .get('/files-pri/T1-F1/download/shot.png')
         .reply(200, '<html>login</html>', { 'Content-Type': 'text/html' });
@@ -180,11 +187,12 @@ describe('hubot-ollama slack', () => {
 
       expect(room.messages[1][1].text).toMatch(/could not be read/);
       expect(chatBody.messages[chatBody.messages.length - 1].images).toBeUndefined();
+      expect(chatBody.model).toBe('llama3.2');
       expect(room.messages[2][1].text).toBe('A cat.');
     });
 
     it('recovers files the adapter drops from file_share messages via the socket event', async () => {
-      mockShow(['completion', 'vision']);
+      mockShow('qwen3-vl');
       nock('https://files.slack.com')
         .get('/files-pri/T1-F1/download/shot.png')
         .reply(200, PNG, { 'Content-Type': 'image/png' });
@@ -204,8 +212,8 @@ describe('hubot-ollama slack', () => {
       expect(chatBody.messages[chatBody.messages.length - 1].images).toEqual([PNG.toString('base64')]);
     });
 
-    it('does not probe or download when images are disabled', async () => {
-      process.env.HUBOT_OLLAMA_IMAGES_ENABLED = 'false';
+    it('ignores attachments when no vision model is configured', async () => {
+      delete process.env.HUBOT_OLLAMA_VISION_MODEL;
       room.destroy();
       room = await helper.createRoom();
       room.robot.adapter.client = { web: { token: 'xoxb-test' } };
@@ -213,8 +221,8 @@ describe('hubot-ollama slack', () => {
 
       await room.user.say('alice', imageMessage());
       await new Promise((resolve) => setTimeout(resolve, 150));
-      delete process.env.HUBOT_OLLAMA_IMAGES_ENABLED;
 
+      expect(chatBody.model).toBe('llama3.2');
       expect(chatBody.messages[chatBody.messages.length - 1].images).toBeUndefined();
       expect(room.messages[1][1].text).toBe('A cat.');
     });

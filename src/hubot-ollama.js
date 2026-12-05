@@ -26,7 +26,7 @@
 //   HUBOT_OLLAMA_MEMORY_MAX_ENTRIES - Max memory entries per context scope before least-recently-accessed eviction (default: 200)
 //   HUBOT_OLLAMA_MEMORY_MAX_CONTENT_CHARS - Max characters stored per memory entry (default: 4000)
 //   HUBOT_OLLAMA_MEMORY_MAX_SUMMARY_CHARS - Max characters for a memory's summary (default: 200)
-//   HUBOT_OLLAMA_IMAGES_ENABLED - Send Slack image attachments to vision-capable models (default: true)
+//   HUBOT_OLLAMA_VISION_MODEL - Model used for prompts with Slack image attachments; images are ignored when unset (optional)
 //
 // Commands:
 //   hubot ask <prompt> - Ask Ollama a question
@@ -76,6 +76,8 @@ module.exports = (robot) => {
   const RAW_MODEL = process.env.HUBOT_OLLAMA_MODEL || DEFAULT_MODEL;
   const MODEL_NAME_ALLOWED = /^[a-z0-9._:-]+$/i;
   const selectedModel = MODEL_NAME_ALLOWED.test(RAW_MODEL) ? RAW_MODEL : DEFAULT_MODEL;
+  const RAW_VISION_MODEL = process.env.HUBOT_OLLAMA_VISION_MODEL || '';
+  const visionModel = MODEL_NAME_ALLOWED.test(RAW_VISION_MODEL) ? RAW_VISION_MODEL : null;
 
   const MAX_PROMPT_CHARS = parseIntEnv('HUBOT_OLLAMA_MAX_PROMPT_CHARS', 2000);
   const TIMEOUT_MS = parseIntEnv('HUBOT_OLLAMA_TIMEOUT_MS', 60000);
@@ -100,7 +102,6 @@ module.exports = (robot) => {
   const MEMORY_MAX_ENTRIES = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_ENTRIES', 200));
   const MEMORY_MAX_CONTENT_CHARS = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_CONTENT_CHARS', 4000));
   const MEMORY_MAX_SUMMARY_CHARS = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_SUMMARY_CHARS', 200));
-  const IMAGES_ENABLED = /^(?:1|true|yes)$/i.test(process.env.HUBOT_OLLAMA_IMAGES_ENABLED || 'true');
   const MAX_IMAGES = 4;
   const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
@@ -221,7 +222,7 @@ module.exports = (robot) => {
       return false;
     }
   })();
-  const IS_CLOUD_MODEL = /[:-]cloud$/i.test(selectedModel);
+  const IS_CLOUD_MODEL = [selectedModel, visionModel].some(m => m && /[:-]cloud$/i.test(m));
   const USES_CLOUD_WEB = WEB_ENABLED && HAS_WEB_API_KEY && TOOLS_ENABLED;
   const USAGE_ENABLED = Boolean(apiKey) && (IS_CLOUD_HOST || IS_CLOUD_MODEL || USES_CLOUD_WEB);
 
@@ -789,39 +790,31 @@ IMPORTANT: Keep the summary under 600 characters.`;
 
   const clearThinkingStatus = async (msg) => setThinkingStatus(msg, '');
 
-  // Model capability cache to avoid repeated probes. A successful probe is
-  // cached indefinitely (a model's declared capabilities don't change at
-  // runtime); a failed probe (e.g. transient network error) is only cached
+  // Model capability cache (per model) to avoid repeated probes. A successful
+  // probe is cached indefinitely (a model's declared capabilities don't change
+  // at runtime); a failed probe (e.g. transient network error) is only cached
   // briefly so it gets retried instead of permanently disabling tools.
-  let modelCapsCached = null;
-  let modelCapsCacheConfirmed = false;
-  let modelCapsProbedAt = 0;
+  const modelCapsCache = new Map();
   const PROBE_FAILURE_RETRY_MS = 5 * 60 * 1000;
 
-  // Probe the selected model's capabilities (e.g. tools, vision) via `ollama.show`
+  // Probe a model's capabilities (e.g. tools) via `ollama.show`
   const probeModelCapabilities = async (modelName) => {
-    if (modelCapsCached !== null) {
-      const stillInCooldown = !modelCapsCacheConfirmed && (Date.now() - modelCapsProbedAt < PROBE_FAILURE_RETRY_MS);
-      if (modelCapsCacheConfirmed || stillInCooldown) {
-        robot.logger.debug(`Model capabilities (cached) model=${modelName}: ${modelCapsCached.join(',')}`);
-        return modelCapsCached;
-      }
+    const cached = modelCapsCache.get(modelName);
+    if (cached && (cached.confirmed || Date.now() - cached.probedAt < PROBE_FAILURE_RETRY_MS)) {
+      robot.logger.debug(`Model capabilities (cached) model=${modelName}: ${cached.caps.join(',')}`);
+      return cached.caps;
     }
 
     try {
       const info = await raceAbort(ollama.show({ model: modelName }), AbortSignal.timeout(TIMEOUT_MS));
-      const caps = Array.isArray(info && info.capabilities) ? info.capabilities : [];
-      modelCapsCached = caps.map(c => String(c).toLowerCase());
-      modelCapsCacheConfirmed = true;
-      modelCapsProbedAt = Date.now();
-      robot.logger.debug(`Model capabilities (probed) model=${modelName}: ${modelCapsCached.join(',')}`);
-      return modelCapsCached;
+      const caps = (Array.isArray(info && info.capabilities) ? info.capabilities : []).map(c => String(c).toLowerCase());
+      modelCapsCache.set(modelName, { caps, confirmed: true, probedAt: Date.now() });
+      robot.logger.debug(`Model capabilities (probed) model=${modelName}: ${caps.join(',')}`);
+      return caps;
     } catch (err) {
       robot.logger.debug(`Model capability probe failed for model=${modelName}: ${err && err.message}`);
-      modelCapsCached = [];
-      modelCapsCacheConfirmed = false;
-      modelCapsProbedAt = Date.now();
-      return modelCapsCached;
+      modelCapsCache.set(modelName, { caps: [], confirmed: false, probedAt: Date.now() });
+      return [];
     }
   };
 
@@ -864,8 +857,8 @@ IMPORTANT: Keep the summary under 600 characters.`;
 
   // Helper function to execute ollama API call with tool support
   // Workflow: (1) First call to determine tools if needed (2) Execute tool(s) (3) Second call to incorporate results
-  const askOllama = async (userPrompt, msg, conversationHistory = [], conversationSummary = null, images = []) => {
-    robot.logger.debug(`Calling Ollama API with model: ${selectedModel}`);
+  const askOllama = async (userPrompt, msg, conversationHistory = [], conversationSummary = null, { images = [], model = selectedModel } = {}) => {
+    robot.logger.debug(`Calling Ollama API with model: ${model}`);
 
     // Build messages array for chat API
     /** @type {OllamaMessage[]} */
@@ -947,7 +940,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
 
     const makeFallbackResponse = async (logMessage) => {
       robot.logger.info(logMessage);
-      const fallbackResponse = await raceAbort(ollama.chat({ model: selectedModel, messages, stream: false }), abortController.signal);
+      const fallbackResponse = await raceAbort(ollama.chat({ model, messages, stream: false }), abortController.signal);
       accumulateTokens(fallbackResponse);
       clearTimeout(timeout);
       if (fallbackResponse.message && fallbackResponse.message.content) {
@@ -1132,7 +1125,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
       const tools = registry.getTools();
 
       // Check if model supports tools and tools are enabled
-      const modelSupportsTools = (await probeModelCapabilities(selectedModel)).includes('tools');
+      const modelSupportsTools = (await probeModelCapabilities(model)).includes('tools');
       const shouldUseTwoCallWorkflow = TOOLS_ENABLED && modelSupportsTools && Object.keys(tools).length > 0;
 
       if (shouldUseTwoCallWorkflow) {
@@ -1151,7 +1144,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
         robot.logger.debug(`Making first LLM call to determine tool need. Available tools: ${toolsArray.map(t => t.function.name).join(', ') || 'none'}`);
 
         const toolDecisionResponse = await raceAbort(ollama.chat({
-          model: selectedModel,
+          model,
           messages,
           stream: false,
           tools: toolsArray
@@ -1281,7 +1274,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
           while (toolIterationCount < maxToolIterations) {
             toolIterationCount++;
             currentResponse = await raceAbort(ollama.chat({
-              model: selectedModel,
+              model,
               messages,
               stream: false,
               tools: toolsArray
@@ -1320,7 +1313,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
               if (chainedResolved.unrecoverable) {
                 // Nameless with no recoverable hint — try a no-tool fallback before bailing
                 robot.logger.info('Chained tool call unrecoverable; making a fallback call without tools.');
-                const fallbackResponse = await raceAbort(ollama.chat({ model: selectedModel, messages, stream: false }), abortController.signal);
+                const fallbackResponse = await raceAbort(ollama.chat({ model, messages, stream: false }), abortController.signal);
                 accumulateTokens(fallbackResponse);
                 if (fallbackResponse.message && fallbackResponse.message.content) {
                   currentResponse = fallbackResponse;
@@ -1492,7 +1485,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
         robot.logger.debug(`Making single LLM call (tools ${reason})`);
 
         const response = await raceAbort(ollama.chat({
-          model: selectedModel,
+          model,
           messages,
           stream: false
         }), abortController.signal);
@@ -1528,7 +1521,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
 
       // Check for model not found
       if (error.message && error.message.includes('not found')) {
-        throw new Error(`The model '${selectedModel}' was not found. You may need to run \`ollama pull ${selectedModel}\` first.`);
+        throw new Error(`The model '${model}' was not found. You may need to run \`ollama pull ${model}\` first.`);
       }
 
       // Re-throw other errors
@@ -1610,19 +1603,16 @@ IMPORTANT: Keep the summary under 600 characters.`;
       }
 
       let images = [];
-      const imageFiles = IMAGES_ENABLED ? getSlackImageFiles(msg) : [];
+      const imageFiles = visionModel ? getSlackImageFiles(msg) : [];
       if (imageFiles.length > 0) {
-        if ((await probeModelCapabilities(selectedModel)).includes('vision')) {
-          images = await downloadSlackImages(imageFiles);
-          if (images.length < Math.min(imageFiles.length, MAX_IMAGES)) {
-            msg.send(formatResponse('Note: some attached images could not be read and were skipped.', msg));
-          }
-        } else {
-          msg.send(formatResponse(`Note: the model \`${selectedModel}\` can't read images, so attachments were ignored.`, msg));
+        images = await downloadSlackImages(imageFiles);
+        if (images.length < Math.min(imageFiles.length, MAX_IMAGES)) {
+          msg.send(formatResponse('Note: some attached images could not be read and were skipped.', msg));
         }
       }
+      const model = images.length > 0 ? visionModel : selectedModel;
 
-      const { content: response, sources } = await askOllama(sanitizedPrompt, msg, conversationHistory, conversationSummary, images);
+      const { content: response, sources } = await askOllama(sanitizedPrompt, msg, conversationHistory, conversationSummary, { images, model });
 
       if (!response || !response.trim()) {
         msg.send(formatResponse('Error: Ollama returned an empty response.', msg));

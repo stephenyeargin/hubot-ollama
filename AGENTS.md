@@ -120,7 +120,7 @@ Implementation and coverage: [src/hubot-ollama.js](src/hubot-ollama.js), [test/c
 - Tool-augmented reasoning: detect tool-capable models, run tool calls, then synthesize final answer.
 - Web retrieval: search then fetch content for grounding.
 - Deterministic JavaScript calculations/transforms via sandboxed REPL tool.
-- Image input: Slack image attachments (`getSlackImageFiles` in [src/utils/ollama-utils.js](src/utils/ollama-utils.js)) are downloaded with the bot token and sent as `images` on the current user message when the model reports `vision` (same cached `probeModelCapabilities` probe as tools). Gated by `HUBOT_OLLAMA_IMAGES_ENABLED` (default on). Images set `untrustedContentIngested` from the start of the interaction.
+- Image input: Slack image attachments (`getSlackImageFiles` in [src/utils/ollama-utils.js](src/utils/ollama-utils.js)) are downloaded with the bot token and sent as `images` on the current user message, and that request is routed to `HUBOT_OLLAMA_VISION_MODEL` (`askOllama`'s `model` option). Off when that env var is unset. Capability probes are cached per model, so the vision model gets the tool workflow only if it reports `tools` itself. Images set `untrustedContentIngested` from the start of the interaction.
 - Output shaping: Slack-safe formatting and Hubot compatibility helpers. In Slack, markdown tables in a reply are sent as Block Kit `table` blocks (`convertToSlackBlocks` in [src/utils/slack-formatter.js](src/utils/slack-formatter.js)) alongside the mrkdwn `text` fallback.
 - Deterministic tool selection via `tool-registry` patterns.
 
@@ -176,7 +176,7 @@ Implementation anchors:
   - `HUBOT_OLLAMA_JS_REPL_ENABLED` — opt-in, default off
   - `HUBOT_OLLAMA_COMMAND_TOOL_ENABLED` — opt-in, default off
   - `HUBOT_OLLAMA_MEMORY_ENABLED` — default on
-  - `HUBOT_OLLAMA_IMAGES_ENABLED` — default on; only has an effect with a vision-capable model
+  - `HUBOT_OLLAMA_VISION_MODEL` — unset by default; setting it enables Slack image attachments
   - Context controls: `HUBOT_OLLAMA_CONTEXT_TTL_MS`, `HUBOT_OLLAMA_CONTEXT_TURNS`, `HUBOT_OLLAMA_CONTEXT_SCOPE`
   - Web controls: `HUBOT_OLLAMA_WEB_ENABLED`, `HUBOT_OLLAMA_WEB_MAX_RESULTS`, `HUBOT_OLLAMA_WEB_FETCH_CONCURRENCY`, `HUBOT_OLLAMA_WEB_MAX_BYTES`, `HUBOT_OLLAMA_WEB_TIMEOUT_MS`
 
