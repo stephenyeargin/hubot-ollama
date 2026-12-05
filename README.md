@@ -158,6 +158,7 @@ When running with the Slack adapter, a markdown table in the model's reply is se
 ### Slack Image Attachments
 When running with the Slack adapter, PNG, JPEG, and WebP images attached to a prompt (e.g. `@hubot ask what's wrong with this graph?` with a screenshot) are passed to the model, provided the model reports the `vision` capability (e.g. `gemma3`, `qwen2.5vl`, `llama3.2-vision`). With a model that lacks vision, the bot says so and answers from the text alone.
 
+- `@hubot-friends/hubot-slack` strips files from messages with uploads before scripts see them, so the plugin also listens on the adapter's Socket Mode connection to recover them.
 - Requires the `files:read` Slack scope. The bot token is taken from the adapter's client, falling back to `HUBOT_SLACK_BOT_TOKEN`.
 - Up to 4 images per message, each at most 10 MB. Images that fail to download are skipped with a note.
 - Images are only sent with the current prompt and are not kept in conversation history.

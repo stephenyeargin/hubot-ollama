@@ -183,6 +183,27 @@ describe('hubot-ollama slack', () => {
       expect(room.messages[2][1].text).toBe('A cat.');
     });
 
+    it('recovers files the adapter drops from file_share messages via the socket event', async () => {
+      mockShow(['completion', 'vision']);
+      nock('https://files.slack.com')
+        .get('/files-pri/T1-F1/download/shot.png')
+        .reply(200, PNG, { 'Content-Type': 'image/png' });
+      mockChat();
+
+      const raw = imageMessage().rawMessage;
+      room.robot.adapter.socket.emit('message', {
+        event: { ...raw, subtype: 'file_share', channel: 'room1', event_ts: raw.ts, thread_ts: '1716399999.000100' }
+      });
+      const topicMessage = createMockTextMessage('hubot ask what is in this picture?');
+      topicMessage.id = raw.ts;
+
+      await room.user.say('alice', topicMessage);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(topicMessage.thread_ts).toBe('1716399999.000100');
+      expect(chatBody.messages[chatBody.messages.length - 1].images).toEqual([PNG.toString('base64')]);
+    });
+
     it('does not probe or download when images are disabled', async () => {
       process.env.HUBOT_OLLAMA_IMAGES_ENABLED = 'false';
       room.destroy();

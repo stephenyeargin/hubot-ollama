@@ -1653,6 +1653,37 @@ IMPORTANT: Keep the summary under 600 characters.`;
     }
   };
 
+  // @hubot-friends/hubot-slack turns any message with a subtype (including
+  // `file_share`, i.e. one with an upload) into a TopicMessage that drops the
+  // raw event, losing its files and thread_ts. Listen on the adapter's socket
+  // for those events and restore rawMessage before listeners run. The socket
+  // listener fires synchronously on emit, ahead of the adapter's async handoff.
+  const fileShareEvents = new Map();
+  const FILE_SHARE_EVENT_TTL_MS = 60 * 1000;
+  const socket = robot.adapter && robot.adapter.socket;
+  if (socket && typeof socket.on === 'function') {
+    socket.on('message', (payload) => {
+      const event = payload && payload.event;
+      if (!event || event.subtype !== 'file_share' || !event.channel) return;
+      const now = Date.now();
+      for (const [key, entry] of fileShareEvents) {
+        if (now - entry.at > FILE_SHARE_EVENT_TTL_MS) fileShareEvents.delete(key);
+      }
+      fileShareEvents.set(`${event.channel}:${event.event_ts || event.ts}`, { event, at: now });
+    });
+
+    robot.receiveMiddleware(async (context) => {
+      const message = context.response && context.response.message;
+      if (!message || message.rawMessage || !message.room || !message.id) return;
+      const key = `${message.room}:${message.id}`;
+      const entry = fileShareEvents.get(key);
+      if (!entry) return;
+      fileShareEvents.delete(key);
+      message.rawMessage = entry.event;
+      if (entry.event.thread_ts) message.thread_ts = entry.event.thread_ts;
+    });
+  }
+
   // Passively capture undirected room messages for ambient context.
   // Uses receiveMiddleware rather than robot.hear() so that catchAll listeners
   // (e.g. RESPOND_TO_ADDRESSED_FALLBACK) are not blocked — a matching hear()
