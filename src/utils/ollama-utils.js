@@ -97,6 +97,24 @@ function looksLikeSecret(text) {
   return SECRET_PATTERNS.some(pattern => pattern.test(text));
 }
 
+const SUPPORTED_IMAGE_MIMETYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+/**
+ * Return image file attachments on a Slack message (any of the adapter's rawMessage shapes).
+ * @param {object} msg - Hubot response object
+ * @returns {Array<{name: string, mimetype: string, size: number, url: string}>}
+ */
+function getSlackImageFiles(msg) {
+  if (!msg || !msg.message) return [];
+  const m = msg.message.message || msg.message;
+  const raw = m.rawMessage || {};
+  const files = raw.files || (raw.event && raw.event.files) || (raw.body && raw.body.event && raw.body.event.files) || [];
+  if (!Array.isArray(files)) return [];
+  return files
+    .filter(f => f && SUPPORTED_IMAGE_MIMETYPES.has(f.mimetype) && (f.url_private_download || f.url_private))
+    .map(f => ({ name: f.name || 'image', mimetype: f.mimetype, size: Number(f.size) || 0, url: f.url_private_download || f.url_private }));
+}
+
 /**
  * Return the thread_ts of an existing thread the message belongs to, or null.
  * Does NOT fall back to the message's own ts — use this when you need to know
@@ -223,6 +241,7 @@ module.exports = {
   truncate,
   getAdapterType,
   getExistingSlackThread,
+  getSlackImageFiles,
   getSlackThreadTs,
   raceAbort,
 };

@@ -26,6 +26,7 @@
 //   HUBOT_OLLAMA_MEMORY_MAX_ENTRIES - Max memory entries per context scope before least-recently-accessed eviction (default: 200)
 //   HUBOT_OLLAMA_MEMORY_MAX_CONTENT_CHARS - Max characters stored per memory entry (default: 4000)
 //   HUBOT_OLLAMA_MEMORY_MAX_SUMMARY_CHARS - Max characters for a memory's summary (default: 200)
+//   HUBOT_OLLAMA_VISION_MODEL - Model used for prompts with Slack image attachments; images are ignored when unset (optional)
 //
 // Commands:
 //   hubot ask <prompt> - Ask Ollama a question
@@ -49,7 +50,7 @@ const { fetchCloudUsage } = require('./tools/ollama-client');
 const createWebFetchTool = require('./tools/web-fetch-tool');
 const createWebSearchTool = require('./tools/web-search-tool');
 const { applyLoggerShims } = require('./utils/hubot-compat');
-const { formatCloudUsage, getAdapterType, sanitizeText, sanitizeSlackBroadcasts, detectPromptInjection, getExistingSlackThread, getSlackThreadTs, raceAbort, truncate } = require('./utils/ollama-utils');
+const { formatCloudUsage, getAdapterType, sanitizeText, sanitizeSlackBroadcasts, detectPromptInjection, getExistingSlackThread, getSlackImageFiles, getSlackThreadTs, raceAbort, truncate } = require('./utils/ollama-utils');
 const { convertToSlackFormat, convertToSlackBlocks } = require('./utils/slack-formatter');
 
 module.exports = (robot) => {
@@ -75,6 +76,8 @@ module.exports = (robot) => {
   const RAW_MODEL = process.env.HUBOT_OLLAMA_MODEL || DEFAULT_MODEL;
   const MODEL_NAME_ALLOWED = /^[a-z0-9._:-]+$/i;
   const selectedModel = MODEL_NAME_ALLOWED.test(RAW_MODEL) ? RAW_MODEL : DEFAULT_MODEL;
+  const RAW_VISION_MODEL = process.env.HUBOT_OLLAMA_VISION_MODEL || '';
+  const visionModel = MODEL_NAME_ALLOWED.test(RAW_VISION_MODEL) ? RAW_VISION_MODEL : null;
 
   const MAX_PROMPT_CHARS = parseIntEnv('HUBOT_OLLAMA_MAX_PROMPT_CHARS', 2000);
   const TIMEOUT_MS = parseIntEnv('HUBOT_OLLAMA_TIMEOUT_MS', 60000);
@@ -99,6 +102,8 @@ module.exports = (robot) => {
   const MEMORY_MAX_ENTRIES = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_ENTRIES', 200));
   const MEMORY_MAX_CONTENT_CHARS = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_CONTENT_CHARS', 4000));
   const MEMORY_MAX_SUMMARY_CHARS = Math.max(1, parseIntEnv('HUBOT_OLLAMA_MEMORY_MAX_SUMMARY_CHARS', 200));
+  const MAX_IMAGES = 4;
+  const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
   // Emoji used with compatible adapters to indicate processing state
   const REQUEST_THINKING_EMOJI = 'thought_balloon';
@@ -217,7 +222,7 @@ module.exports = (robot) => {
       return false;
     }
   })();
-  const IS_CLOUD_MODEL = /[:-]cloud$/i.test(selectedModel);
+  const IS_CLOUD_MODEL = [selectedModel, visionModel].some(m => m && /[:-]cloud$/i.test(m));
   const USES_CLOUD_WEB = WEB_ENABLED && HAS_WEB_API_KEY && TOOLS_ENABLED;
   const USAGE_ENABLED = Boolean(apiKey) && (IS_CLOUD_HOST || IS_CLOUD_MODEL || USES_CLOUD_WEB);
 
@@ -785,48 +790,75 @@ IMPORTANT: Keep the summary under 600 characters.`;
 
   const clearThinkingStatus = async (msg) => setThinkingStatus(msg, '');
 
-  // Model tool support cache to avoid repeated probes. A successful probe is
-  // cached indefinitely (a model's declared capabilities don't change at
-  // runtime); a failed probe (e.g. transient network error) is only cached
+  // Model capability cache (per model) to avoid repeated probes. A successful
+  // probe is cached indefinitely (a model's declared capabilities don't change
+  // at runtime); a failed probe (e.g. transient network error) is only cached
   // briefly so it gets retried instead of permanently disabling tools.
-  let modelSupportsCached = null;
-  let modelSupportsCacheConfirmed = false;
-  let modelSupportsProbedAt = 0;
+  const modelCapsCache = new Map();
   const PROBE_FAILURE_RETRY_MS = 5 * 60 * 1000;
 
-  // Probe if the selected model supports tools via `ollama.show`
-  const probeModelToolsSupport = async (modelName) => {
-    if (modelSupportsCached !== null) {
-      const stillInCooldown = !modelSupportsCacheConfirmed && (Date.now() - modelSupportsProbedAt < PROBE_FAILURE_RETRY_MS);
-      if (modelSupportsCacheConfirmed || stillInCooldown) {
-        robot.logger.debug(`Model tool support (cached) model=${modelName}: ${modelSupportsCached}`);
-        return modelSupportsCached;
-      }
+  // Probe a model's capabilities (e.g. tools) via `ollama.show`
+  const probeModelCapabilities = async (modelName) => {
+    const cached = modelCapsCache.get(modelName);
+    if (cached && (cached.confirmed || Date.now() - cached.probedAt < PROBE_FAILURE_RETRY_MS)) {
+      robot.logger.debug(`Model capabilities (cached) model=${modelName}: ${cached.caps.join(',')}`);
+      return cached.caps;
     }
 
     try {
-      const info = await ollama.show({ model: modelName });
-      const caps = Array.isArray(info && info.capabilities) ? info.capabilities : [];
-      const capList = caps.map(String);
-      const supportsTools = capList.some(c => /tools/i.test(c));
-      modelSupportsCached = Boolean(supportsTools);
-      modelSupportsCacheConfirmed = true;
-      modelSupportsProbedAt = Date.now();
-      robot.logger.debug(`Model tool support (probed) model=${modelName}: ${modelSupportsCached} caps=${capList.join(',')}`);
-      return modelSupportsCached;
+      const info = await raceAbort(ollama.show({ model: modelName }), AbortSignal.timeout(TIMEOUT_MS));
+      const caps = (Array.isArray(info && info.capabilities) ? info.capabilities : []).map(c => String(c).toLowerCase());
+      modelCapsCache.set(modelName, { caps, confirmed: true, probedAt: Date.now() });
+      robot.logger.debug(`Model capabilities (probed) model=${modelName}: ${caps.join(',')}`);
+      return caps;
     } catch (err) {
-      robot.logger.debug(`Model tool support probe failed for model=${modelName}: ${err && err.message}`);
-      modelSupportsCached = false;
-      modelSupportsCacheConfirmed = false;
-      modelSupportsProbedAt = Date.now();
-      return false;
+      robot.logger.debug(`Model capability probe failed for model=${modelName}: ${err && err.message}`);
+      modelCapsCache.set(modelName, { caps: [], confirmed: false, probedAt: Date.now() });
+      return [];
     }
+  };
+
+  // Slack's url_private requires the bot token; without `files:read` Slack
+  // can answer with an HTML page and a 200 status, hence the content-type check.
+  const downloadSlackImages = async (files) => {
+    const token = robot?.adapter?.client?.web?.token || process.env.HUBOT_SLACK_BOT_TOKEN;
+    if (!token) {
+      robot.logger.warn('Image attachment skipped: no Slack bot token available');
+      return [];
+    }
+    const images = [];
+    for (const file of files.slice(0, MAX_IMAGES)) {
+      if (file.size > MAX_IMAGE_BYTES) {
+        robot.logger.info(`Image attachment skipped (${file.size} bytes exceeds ${MAX_IMAGE_BYTES}): ${file.name}`);
+        continue;
+      }
+      try {
+        const res = await fetch(file.url, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(TIMEOUT_MS)
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.startsWith('image/')) {
+          robot.logger.warn(`Image attachment download failed for ${file.name}: status=${res.status} type=${contentType} (does the Slack app have the files:read scope?)`);
+          continue;
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > MAX_IMAGE_BYTES) {
+          robot.logger.info(`Image attachment skipped (${buf.length} bytes exceeds ${MAX_IMAGE_BYTES}): ${file.name}`);
+          continue;
+        }
+        images.push(buf.toString('base64'));
+      } catch (err) {
+        robot.logger.warn(`Image attachment download failed for ${file.name}: ${err.message}`);
+      }
+    }
+    return images;
   };
 
   // Helper function to execute ollama API call with tool support
   // Workflow: (1) First call to determine tools if needed (2) Execute tool(s) (3) Second call to incorporate results
-  const askOllama = async (userPrompt, msg, conversationHistory = [], conversationSummary = null) => {
-    robot.logger.debug(`Calling Ollama API with model: ${selectedModel}`);
+  const askOllama = async (userPrompt, msg, conversationHistory = [], conversationSummary = null, { images = [], model = selectedModel } = {}) => {
+    robot.logger.debug(`Calling Ollama API with model: ${model}`);
 
     // Build messages array for chat API
     /** @type {OllamaMessage[]} */
@@ -874,7 +906,10 @@ IMPORTANT: Keep the summary under 600 characters.`;
     // Add current user prompt — wrapped in structural delimiters to reduce delimiter
     // injection risk (model can still be tricked, but explicit delimiters make it harder
     // to craft input that blends with system-level instructions).
-    messages.push({ role: 'user', content: `<user_input>${finalUserPrompt}</user_input>` });
+    /** @type {OllamaMessage} */
+    const userMessage = { role: 'user', content: `<user_input>${finalUserPrompt}</user_input>` };
+    if (images.length > 0) userMessage.images = images;
+    messages.push(userMessage);
     robot.logger.debug(`Assembled ${messages.length} messages for chat API`);
 
     // Track interaction statistics
@@ -905,7 +940,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
 
     const makeFallbackResponse = async (logMessage) => {
       robot.logger.info(logMessage);
-      const fallbackResponse = await raceAbort(ollama.chat({ model: selectedModel, messages, stream: false }), abortController.signal);
+      const fallbackResponse = await raceAbort(ollama.chat({ model, messages, stream: false }), abortController.signal);
       accumulateTokens(fallbackResponse);
       clearTimeout(timeout);
       if (fallbackResponse.message && fallbackResponse.message.content) {
@@ -946,7 +981,8 @@ IMPORTANT: Keep the summary under 600 characters.`;
     // can refuse confirmed:true once this flips true, regardless of what the
     // model claims.
     const UNTRUSTED_CONTENT_TOOLS = new Set(['hubot_ollama_web_search', 'hubot_ollama_web_fetch']);
-    let untrustedContentIngested = false;
+    // Attached images can carry injected instructions too (e.g. a screenshot of a web page).
+    let untrustedContentIngested = images.length > 0;
 
     // Create a unique invocation ID for per-invocation URL tracking
     // This allows URLs to be re-fetched in follow-up questions, but prevents
@@ -1089,7 +1125,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
       const tools = registry.getTools();
 
       // Check if model supports tools and tools are enabled
-      const modelSupportsTools = await probeModelToolsSupport(selectedModel);
+      const modelSupportsTools = (await probeModelCapabilities(model)).includes('tools');
       const shouldUseTwoCallWorkflow = TOOLS_ENABLED && modelSupportsTools && Object.keys(tools).length > 0;
 
       if (shouldUseTwoCallWorkflow) {
@@ -1108,7 +1144,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
         robot.logger.debug(`Making first LLM call to determine tool need. Available tools: ${toolsArray.map(t => t.function.name).join(', ') || 'none'}`);
 
         const toolDecisionResponse = await raceAbort(ollama.chat({
-          model: selectedModel,
+          model,
           messages,
           stream: false,
           tools: toolsArray
@@ -1238,7 +1274,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
           while (toolIterationCount < maxToolIterations) {
             toolIterationCount++;
             currentResponse = await raceAbort(ollama.chat({
-              model: selectedModel,
+              model,
               messages,
               stream: false,
               tools: toolsArray
@@ -1277,7 +1313,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
               if (chainedResolved.unrecoverable) {
                 // Nameless with no recoverable hint — try a no-tool fallback before bailing
                 robot.logger.info('Chained tool call unrecoverable; making a fallback call without tools.');
-                const fallbackResponse = await raceAbort(ollama.chat({ model: selectedModel, messages, stream: false }), abortController.signal);
+                const fallbackResponse = await raceAbort(ollama.chat({ model, messages, stream: false }), abortController.signal);
                 accumulateTokens(fallbackResponse);
                 if (fallbackResponse.message && fallbackResponse.message.content) {
                   currentResponse = fallbackResponse;
@@ -1449,7 +1485,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
         robot.logger.debug(`Making single LLM call (tools ${reason})`);
 
         const response = await raceAbort(ollama.chat({
-          model: selectedModel,
+          model,
           messages,
           stream: false
         }), abortController.signal);
@@ -1485,7 +1521,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
 
       // Check for model not found
       if (error.message && error.message.includes('not found')) {
-        throw new Error(`The model '${selectedModel}' was not found. You may need to run \`ollama pull ${selectedModel}\` first.`);
+        throw new Error(`The model '${model}' was not found. You may need to run \`ollama pull ${model}\` first.`);
       }
 
       // Re-throw other errors
@@ -1566,7 +1602,17 @@ IMPORTANT: Keep the summary under 600 characters.`;
         reactionAdded = await addThinkingReaction(msg, REQUEST_THINKING_EMOJI);
       }
 
-      const { content: response, sources } = await askOllama(sanitizedPrompt, msg, conversationHistory, conversationSummary);
+      let images = [];
+      const imageFiles = visionModel ? getSlackImageFiles(msg) : [];
+      if (imageFiles.length > 0) {
+        images = await downloadSlackImages(imageFiles);
+        if (images.length < Math.min(imageFiles.length, MAX_IMAGES)) {
+          msg.send(formatResponse('Note: some attached images could not be read and were skipped.', msg));
+        }
+      }
+      const model = images.length > 0 ? visionModel : selectedModel;
+
+      const { content: response, sources } = await askOllama(sanitizedPrompt, msg, conversationHistory, conversationSummary, { images, model });
 
       if (!response || !response.trim()) {
         msg.send(formatResponse('Error: Ollama returned an empty response.', msg));
@@ -1596,6 +1642,37 @@ IMPORTANT: Keep the summary under 600 characters.`;
       }
     }
   };
+
+  // @hubot-friends/hubot-slack turns any message with a subtype (including
+  // `file_share`, i.e. one with an upload) into a TopicMessage that drops the
+  // raw event, losing its files and thread_ts. Listen on the adapter's socket
+  // for those events and restore rawMessage before listeners run. The socket
+  // listener fires synchronously on emit, ahead of the adapter's async handoff.
+  const fileShareEvents = new Map();
+  const FILE_SHARE_EVENT_TTL_MS = 60 * 1000;
+  const socket = robot.adapter && robot.adapter.socket;
+  if (socket && typeof socket.on === 'function') {
+    socket.on('message', (payload) => {
+      const event = payload && payload.event;
+      if (!event || event.subtype !== 'file_share' || !event.channel) return;
+      const now = Date.now();
+      for (const [key, entry] of fileShareEvents) {
+        if (now - entry.at > FILE_SHARE_EVENT_TTL_MS) fileShareEvents.delete(key);
+      }
+      fileShareEvents.set(`${event.channel}:${event.event_ts || event.ts}`, { event, at: now });
+    });
+
+    robot.receiveMiddleware(async (context) => {
+      const message = context.response && context.response.message;
+      if (!message || message.rawMessage || !message.room || !message.id) return;
+      const key = `${message.room}:${message.id}`;
+      const entry = fileShareEvents.get(key);
+      if (!entry) return;
+      fileShareEvents.delete(key);
+      message.rawMessage = entry.event;
+      if (entry.event.thread_ts) message.thread_ts = entry.event.thread_ts;
+    });
+  }
 
   // Passively capture undirected room messages for ambient context.
   // Uses receiveMiddleware rather than robot.hear() so that catchAll listeners

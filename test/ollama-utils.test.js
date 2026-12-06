@@ -76,6 +76,21 @@ describe('ollama-utils', () => {
     });
   });
 
+  describe('getSlackImageFiles', () => {
+    test('returns supported images from rawMessage and event shapes', () => {
+      const file = { name: 'a.png', mimetype: 'image/png', size: 5, url_private: 'https://files.slack.com/a.png' };
+      const other = { name: 'b.pdf', mimetype: 'application/pdf', size: 5, url_private: 'https://files.slack.com/b.pdf' };
+      const expected = [{ name: 'a.png', mimetype: 'image/png', size: 5, url: 'https://files.slack.com/a.png' }];
+      expect(utils.getSlackImageFiles({ message: { rawMessage: { files: [file, other] } } })).toEqual(expected);
+      expect(utils.getSlackImageFiles({ message: { rawMessage: { event: { files: [file] } } } })).toEqual(expected);
+    });
+
+    test('returns empty array without files', () => {
+      expect(utils.getSlackImageFiles({ message: { rawMessage: {} } })).toEqual([]);
+      expect(utils.getSlackImageFiles(null)).toEqual([]);
+    });
+  });
+
   describe('getSlackThreadTs', () => {
     test('returns undefined for null/missing msg', () => {
       expect(utils.getSlackThreadTs(null)).toBeUndefined();

@@ -120,6 +120,114 @@ describe('hubot-ollama slack', () => {
     });
   });
 
+  describe('image attachments', () => {
+    const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const imageMessage = () => createMockTextMessage('hubot ask what is in this picture?', {
+      rawMessage: {
+        ts: '1716400000.000500',
+        files: [
+          { name: 'shot.png', mimetype: 'image/png', size: PNG.length, url_private_download: 'https://files.slack.com/files-pri/T1-F1/download/shot.png' },
+          { name: 'notes.txt', mimetype: 'text/plain', size: 10, url_private_download: 'https://files.slack.com/files-pri/T1-F2/download/notes.txt' }
+        ]
+      }
+    });
+    const mockShow = (model) => nock(OLLAMA_HOST).post('/api/show', { model }).reply(200, { capabilities: ['completion'] });
+    let chatBody;
+    const mockChat = () => nock(OLLAMA_HOST).post('/api/chat', (body) => { chatBody = body; return true; })
+      .reply(200, { message: { role: 'assistant', content: 'A cat.' }, done: true });
+
+    beforeEach(async () => {
+      chatBody = null;
+      process.env.HUBOT_OLLAMA_VISION_MODEL = 'qwen3-vl';
+      room.destroy();
+      room = await helper.createRoom();
+      room.robot.adapter.client = { web: { token: 'xoxb-test' } };
+    });
+
+    afterEach(() => {
+      delete process.env.HUBOT_OLLAMA_VISION_MODEL;
+    });
+
+    it('downloads images with the bot token and sends them to the vision model', async () => {
+      mockShow('qwen3-vl');
+      const download = nock('https://files.slack.com', { reqheaders: { authorization: 'Bearer xoxb-test' } })
+        .get('/files-pri/T1-F1/download/shot.png')
+        .reply(200, PNG, { 'Content-Type': 'image/png' });
+      mockChat();
+
+      await room.user.say('alice', imageMessage());
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(download.isDone()).toBe(true);
+      const userMessage = chatBody.messages[chatBody.messages.length - 1];
+      expect(userMessage.images).toEqual([PNG.toString('base64')]);
+      expect(chatBody.model).toBe('qwen3-vl');
+      expect(room.messages[1][1].text).toBe('A cat.');
+    });
+
+    it('uses the default model for prompts without images', async () => {
+      mockShow('llama3.2');
+      mockChat();
+
+      await room.user.say('alice', 'hubot ask what is the capital of France?');
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(chatBody.model).toBe('llama3.2');
+    });
+
+    it('falls back to the default model when no image could be downloaded', async () => {
+      mockShow('llama3.2');
+      nock('https://files.slack.com')
+        .get('/files-pri/T1-F1/download/shot.png')
+        .reply(200, '<html>login</html>', { 'Content-Type': 'text/html' });
+      mockChat();
+
+      await room.user.say('alice', imageMessage());
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(room.messages[1][1].text).toMatch(/could not be read/);
+      expect(chatBody.messages[chatBody.messages.length - 1].images).toBeUndefined();
+      expect(chatBody.model).toBe('llama3.2');
+      expect(room.messages[2][1].text).toBe('A cat.');
+    });
+
+    it('recovers files the adapter drops from file_share messages via the socket event', async () => {
+      mockShow('qwen3-vl');
+      nock('https://files.slack.com')
+        .get('/files-pri/T1-F1/download/shot.png')
+        .reply(200, PNG, { 'Content-Type': 'image/png' });
+      mockChat();
+
+      const raw = imageMessage().rawMessage;
+      room.robot.adapter.socket.emit('message', {
+        event: { ...raw, subtype: 'file_share', channel: 'room1', event_ts: raw.ts, thread_ts: '1716399999.000100' }
+      });
+      const topicMessage = createMockTextMessage('hubot ask what is in this picture?');
+      topicMessage.id = raw.ts;
+
+      await room.user.say('alice', topicMessage);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(topicMessage.thread_ts).toBe('1716399999.000100');
+      expect(chatBody.messages[chatBody.messages.length - 1].images).toEqual([PNG.toString('base64')]);
+    });
+
+    it('ignores attachments when no vision model is configured', async () => {
+      delete process.env.HUBOT_OLLAMA_VISION_MODEL;
+      room.destroy();
+      room = await helper.createRoom();
+      room.robot.adapter.client = { web: { token: 'xoxb-test' } };
+      mockChat();
+
+      await room.user.say('alice', imageMessage());
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      expect(chatBody.model).toBe('llama3.2');
+      expect(chatBody.messages[chatBody.messages.length - 1].images).toBeUndefined();
+      expect(room.messages[1][1].text).toBe('A cat.');
+    });
+  });
+
   describe('usage command', () => {
     it('sends cloud usage as a table block', async () => {
       process.env.HUBOT_OLLAMA_API_KEY = 'test-key';
