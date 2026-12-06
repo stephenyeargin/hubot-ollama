@@ -819,7 +819,7 @@ IMPORTANT: Keep the summary under 600 characters.`;
   };
 
   // Slack's url_private requires the bot token; without `files:read` Slack
-  // answers 200 with an HTML login page, hence the content-type check.
+  // can answer with an HTML page and a 200 status, hence the content-type check.
   const downloadSlackImages = async (files) => {
     const token = robot?.adapter?.client?.web?.token || process.env.HUBOT_SLACK_BOT_TOKEN;
     if (!token) {
